@@ -478,16 +478,12 @@ impl<'a> StreamingEncoder<'a> {
 
     /// How many of the buffered bytes the next block should take.
     ///
-    /// The optimal parsers always take a full block. Every other strategy runs
-    /// the fingerprinting split heuristic that the one-shot encoder runs, which
-    /// ends the block where the content's statistics change rather than at a
-    /// fixed size. It reads exactly one block of input, which is what makes it
-    /// usable here at all.
+    /// Every strategy runs the fingerprinting split heuristic that the one-shot
+    /// encoder runs, which ends the block where the content's statistics change
+    /// rather than at a fixed size. It reads exactly one block of input, which
+    /// is what makes it usable here at all.
     fn next_block_size(&self) -> usize {
         let available = self.buffered_input.len();
-        if self.params.upstream_cparams.strategy.is_optimal() {
-            return available.min(self.block_size());
-        }
         upstream_optimal_block_size(
             &self.buffered_input,
             0,

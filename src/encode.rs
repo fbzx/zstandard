@@ -102,13 +102,6 @@ impl UpstreamStrategy {
         )
     }
 
-    pub(crate) fn is_optimal(self) -> bool {
-        matches!(
-            self,
-            Self::BinaryTreeOpt | Self::BinaryTreeUltra | Self::BinaryTreeUltra2
-        )
-    }
-
     fn default_block_split_level(self) -> usize {
         match self {
             Self::Fast => 0,
@@ -317,6 +310,8 @@ fn upstream_split_block(block: &[u8], split_level: usize) -> usize {
     upstream_split_block_by_chunks(block, split_level - 1)
 }
 
+/// Upstream's `ZSTD_optimalBlockSize`. Its split level table has a row for
+/// every strategy, the optimal parsers included.
 pub(crate) fn upstream_optimal_block_size(
     src: &[u8],
     block_start: usize,
@@ -5509,17 +5504,11 @@ mod tests {
     /// uses. And it only measures the one-shot encoder, so streaming size
     /// parity is unmeasured by anything that fails.
     const KNOWN_UPSTREAM_SIZE_GAPS: &[(&str, u8, isize)] = &[
-        // Levels 18 and up on this case. The delta is not a fixed parse tie: it
-        // is -7 at 256 KiB (we are smaller), +9 at 512 KiB, +51 at 1 MiB, and
-        // +77 at 4 MiB, so it is a scatter of individual block decisions going
-        // upstream's way slightly more often than ours rather than one
-        // divergence. It shrinks in relative terms as the input grows, ending
-        // at 0.006%.
-        ("mixed-entropy", 18, 9),
-        ("mixed-entropy", 19, 9),
-        ("mixed-entropy", 20, 9),
-        ("mixed-entropy", 21, 9),
-        ("mixed-entropy", 22, 9),
+        // `("mixed-entropy", 18..=22, 9)` sat here until 2026-09-18, read as a
+        // scatter of block decisions. It was one decision: the optimal
+        // strategies skipped upstream's pre-parse block splitter, so every
+        // boundary fell at 128 KiB.
+        //
         // `("wikipedia", 5, 3)` sat here until 2026-08-06. It was opened
         // deliberately, by deleting the eager tail insert at the end of a block,
         // and closed by the repcode substitution reaching the row-lazy parsers
@@ -10673,25 +10662,13 @@ fn encode_all_into_scratch(
                 ldm.as_mut(),
             )?;
             while block_start < src.len() {
-                // C determines block size via ZSTD_findBlockSize: min(blockSizeMax,
-                // remaining). For optimal strategies (btopt/btultra/btultra2), the
-                // pre-compression block-split fingerprinting heuristic is expensive
-                // (sampling_rate=1 scans every byte) and rarely beneficial — it adds
-                // 30-40% overhead on highly-compressible data while finding no split
-                // points. Use C's simple formula for these strategies. Lower strategies
-                // keep the heuristic since their cheaper sampling_rate still pays off
-                // for heterogeneous data.
-                let block_size = if params.upstream_cparams.strategy.is_optimal() {
-                    block_size_max.min(src.len() - block_start)
-                } else {
-                    upstream_optimal_block_size(
-                        src,
-                        block_start,
-                        block_size_max,
-                        params.upstream_cparams.strategy,
-                        savings,
-                    )
-                };
+                let block_size = upstream_optimal_block_size(
+                    src,
+                    block_start,
+                    block_size_max,
+                    params.upstream_cparams.strategy,
+                    savings,
+                );
                 let block_end = block_start + block_size;
                 let block_out_start = out.len();
                 encode_block_into_contiguous(
@@ -10740,17 +10717,13 @@ fn encode_all_into_scratch(
                 state
             });
             while block_start < src.len() {
-                let block_size = if params.upstream_cparams.strategy.is_optimal() {
-                    block_size_max.min(src.len() - block_start)
-                } else {
-                    upstream_optimal_block_size(
-                        src,
-                        block_start,
-                        block_size_max,
-                        params.upstream_cparams.strategy,
-                        savings,
-                    )
-                };
+                let block_size = upstream_optimal_block_size(
+                    src,
+                    block_start,
+                    block_size_max,
+                    params.upstream_cparams.strategy,
+                    savings,
+                );
                 let block_end = block_start + block_size;
                 let block_out_start = out.len();
                 encode_block_into_prefixed_contiguous(

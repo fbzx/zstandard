@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The optimal parsers, level 16 and up on inputs over 256 KiB and level 13 and up below that, ended every block at a fixed 128 KiB. The pre-parse block splitter that every lower level already runs now runs there too, so a block ends where the content's statistics change, as it does upstream. Block boundaries at these levels now match upstream's, and so do the sizes they produce: on the benchmark corpora only `mixed-entropy` moves, up to 0.13% larger at level 16 and 78 bytes smaller at 18 through 22, each row landing on upstream's byte count exactly. Large mixed inputs, which is where the splitter earns its keep, close most of their remaining size gap to upstream. Encode speed is unchanged within measurement. Output at these levels changes for any input the splitter divides.
+
 ## [0.1.8] - 2026-09-17
 
 ### Changed
