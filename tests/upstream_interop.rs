@@ -4615,7 +4615,7 @@ fn parameter_overrides_are_byte_identical_to_upstream() {
     // parameter has contributed.
     assert_eq!(
         (asserted, recorded_rows, differential_rows),
-        (1000, 674, 471),
+        (1048, 674, 423),
         "the sweep's shape changed: {asserted} byte-identical rows, \
          {recorded_rows} recorded ones and {differential_rows} differential ones"
     );
@@ -5112,16 +5112,18 @@ fn a_window_the_body_outgrows_keeps_the_tree_upstreams() {
     );
 
     // The bound above is one-directional, so it cannot notice the parse
-    // drifting as long as the frames stay small. This is the other half: 124
+    // drifting as long as the frames stay small. This is the other half: 131
     // of the 132 rows are upstream's exact bytes, and losing them would mean
     // something moved even though nothing got bigger.
     //
-    // The 8 that differ are almost all in this crate's favour and none is
-    // large -- the worst overshoot in the whole grid is 210 bytes on 161 KB,
-    // 0.13%, against a bound of 1%. Before the insert floor was fixed the same
-    // grid ran to 10.93%.
+    // The 1 that differs (`raw-dictionary` at 1 MiB, L16, window_log 17) is
+    // 17 bytes in this crate's favour, and no row in the grid is larger than
+    // upstream's at all. Before the insert floor was fixed the same grid ran
+    // to 10.93% over; before the table-log search fix, 7 more of these rows
+    // also differed, closed by the same fix that closed the raw-dictionary
+    // and LDM gaps above.
     assert_eq!(
-        identical, 124,
+        identical, 131,
         "the number of rows matching upstream byte for byte changed"
     );
 }
@@ -5542,10 +5544,14 @@ const LDM_DICTIONARY_SIZE_GAPS: &[(&str, &str, &str, usize, usize)] = &[
     ("wikipedia", "6", "raw", 14608, 14603),
     ("wikipedia", "7", "raw", 12377, 12373),
     ("wikipedia", "7", "trained", 12143, 12139),
-    ("wikipedia", "8", "raw", 12209, 12207),
+    // `("wikipedia", "8", "raw", 12209, 12207)` sat here until 2026-09-18,
+    // closed by the table-log search fix below `KNOWN_UPSTREAM_SIZE_GAPS`.
     ("wikipedia", "8", "trained", 12049, 12047),
-    ("wikipedia", "9", "raw", 12578, 12576),
-    ("wikipedia", "9", "trained", 12389, 12387),
+    // L9 raw improved by the same fix (12578 -> 12577); L9 trained moved the
+    // other way (12389 -> 12390), the same boundary tie widening the search
+    // can land on either side of, seen directly on `raw-dictionary` there.
+    ("wikipedia", "9", "raw", 12577, 12576),
+    ("wikipedia", "9", "trained", 12390, 12387),
 ];
 
 /// Long-distance matching with a dictionary engages where upstream's does, and
@@ -5841,10 +5847,9 @@ fn long_distance_matching_engages_where_upstreams_does_and_is_never_larger() {
 /// upstream's, with both sizes. Level 5 with a forced strategy is a parameter
 /// combination no level produces, and this crate does not match upstream
 /// throughout those; the two rows here are 3 and 2 bytes on 210 KB.
-const LDM_SIZE_GAPS: &[(&str, &str, usize, usize)] = &[
-    ("tabular-csv", "8", 210769, 210766),
-    ("tabular-csv", "9", 210347, 210345),
-];
+// `("tabular-csv", "8", 210769, 210766)` and `("tabular-csv", "9", ...)` sat
+// here until 2026-09-18, closed by the same table-log search fix.
+const LDM_SIZE_GAPS: &[(&str, &str, usize, usize)] = &[];
 
 /// The window a case in the sweep below resolves to when it does not pin one.
 ///
