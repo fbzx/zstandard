@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The decoder reads the three FSE states separately when enough input remains for full-word reloads. On x86-64, 4 MiB level-3 JSON and raw-dictionary frames decode about 5% and 7% faster. Across all benchmark levels, median decode throughput rises 13% on raw dictionary and falls 3% on mixed entropy. Encoded bytes are unchanged.
+- When the longest match extends the optimal parser's search, the encoder handles it before scanning shorter lengths. On x86-64, level-22 encoding is about 15% faster on Wikipedia and trained-dictionary inputs and 7% faster on JSON. Encoded bytes are unchanged.
 
 ## [0.1.9] - 2026-10-22
 

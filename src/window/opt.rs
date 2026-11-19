@@ -1862,24 +1862,32 @@ pub(crate) fn update_optimal_match_nodes<const IS_ULTRA: bool>(
         // C calls ZSTD_getMatchPrice per length; the offset is the same at
         // every one of them, so its share is paid here instead.
         let candidate_price = base_price + price_model.offset_price(candidate.offset_value);
+        let pos = cur + ml as usize;
+        // Only the longest match can extend last_pos in this scan.
+        if pos > *last_pos {
+            let price = candidate_price + price_model.match_length_price(ml);
+            while *last_pos < pos {
+                *last_pos += 1;
+                // SAFETY: last_pos never exceeds pos, which is within nodes.
+                unsafe {
+                    let gap = nodes.get_unchecked_mut(*last_pos);
+                    gap.price = MAX_PRICE;
+                    gap.litlen = u32::MAX; // This position does not end a match.
+                }
+            }
+            let node = &mut nodes[pos];
+            node.price = price;
+            node.off = candidate.offset_value;
+            node.mlen = ml;
+            node.litlen = 0;
+            ml -= 1;
+        }
         while ml >= start_ml {
             let pos = cur + ml as usize;
             debug_assert!(pos <= horizon && pos < nodes.len());
             let price = candidate_price + price_model.match_length_price(ml);
-            // C lines 1318-1326: when pos extends beyond the frontier,
-            // gap-fill intermediate positions with MAX_PRICE sentinel.
-            // SAFETY: pos = cur + ml where ml <= max_reach = horizon - cur,
-            // so pos <= horizon < nodes.len().
-            let beyond = pos > *last_pos;
-            if beyond || price < unsafe { nodes.get_unchecked(pos) }.price {
-                while *last_pos < pos {
-                    *last_pos += 1;
-                    unsafe {
-                        let gap = nodes.get_unchecked_mut(*last_pos);
-                        gap.price = MAX_PRICE;
-                        gap.litlen = u32::MAX; // C: !0, "not an end of match"
-                    }
-                }
+            // SAFETY: pos <= horizon < nodes.len().
+            if price < unsafe { nodes.get_unchecked(pos) }.price {
                 unsafe {
                     let node = nodes.get_unchecked_mut(pos);
                     node.price = price;
