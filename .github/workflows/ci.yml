@@ -117,6 +117,7 @@ jobs:
       # Raise the budget deliberately, in the same commit that adds the use.
       - name: unsafe budget
         run: |
+          # 144 after sharing the bitstream reload and sequence setup.
           # 147 since Huffman's double-symbol (X2) literal decoder added three.
           # It was 146 after `decode_into_slice`: two in `decode_out.rs` for
           # the destination's `set_len` and its memcpy append, one for the
@@ -126,7 +127,7 @@ jobs:
           # the two dead dict-match-state prefix walks came out of `fast.rs`
           # and `double_fast.rs`. Lower the budget whenever a deletion drops
           # it, or the ratchet only ever loosens.
-          budget=147
+          budget=144
           actual=$(grep -r 'allow(unsafe_code)' src --include='*.rs' -o | wc -l | tr -d ' ')
           echo "allow(unsafe_code) sites: $actual (budget $budget)"
           if [ "$actual" -gt "$budget" ]; then

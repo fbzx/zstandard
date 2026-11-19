@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The decoder reads the three FSE states separately when enough input remains for full-word reloads. On x86-64, 4 MiB level-3 JSON and raw-dictionary frames decode about 5% and 7% faster. Across all benchmark levels, median decode throughput rises 13% on raw dictionary and falls 3% on mixed entropy. Encoded bytes are unchanged.
+
 ## [0.1.9] - 2026-10-22
 
 ### Fixed

@@ -274,6 +274,15 @@ impl<'a> BitDStream<'a> {
         value
     }
 
+    #[inline(always)]
+    pub(crate) fn read_sequence_state_bits(&mut self, width: u32) -> usize {
+        debug_assert!(width <= 9 && self.bits_consumed + width <= CONTAINER_BITS);
+        // Read one extra bit so a zero-width FSE read can use the same shift.
+        let bits = self.look_bits_fast(width + 1) >> 1;
+        self.skip_bits(width);
+        bits as usize
+    }
+
     /// Like `read_bits_fast` but safe to call with `nb_bits == 0` (returns 0).
     /// Uses a mask to clear the result when nb_bits is 0, avoiding the
     /// undefined-shift issue in `look_bits_fast`.
@@ -339,14 +348,24 @@ impl<'a> BitDStream<'a> {
         debug_assert!(self.ptr.addr() + CONTAINER_BYTES <= self.end.addr());
     }
 
+    #[inline(always)]
+    pub(crate) fn can_reload_sequence(&self) -> bool {
+        // One sequence can reload twice before the next bounds check.
+        self.bytes_behind_ptr() >= 2 * CONTAINER_BYTES
+    }
+
+    /// # Safety
+    /// The cursor must point to a full word in the input slice, with at least
+    /// `bits_consumed / 8` bytes before it. At most 64 bits may be consumed.
     #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) fn reload_fast(&mut self) -> BitDStreamStatus {
-        if self.bytes_behind_ptr() < CONTAINER_BYTES {
-            return BitDStreamStatus::Overflow;
-        }
-
+    pub(crate) unsafe fn reload_full_word(&mut self) -> BitDStreamStatus {
         let consumed_bytes = (self.bits_consumed >> 3) as usize;
+        debug_assert!(
+            self.bits_consumed <= CONTAINER_BITS && consumed_bytes <= self.bytes_behind_ptr()
+        );
+        // SAFETY: the subtraction stays in the input slice. Moving the cursor
+        // toward the start leaves room to read a full word.
         unsafe {
             self.ptr = self.ptr.sub(consumed_bytes);
             self.bits_consumed &= 7;
@@ -356,14 +375,29 @@ impl<'a> BitDStream<'a> {
         BitDStreamStatus::Unfinished
     }
 
-    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(crate) fn reload_fast(&mut self) -> BitDStreamStatus {
+        self.reload_impl::<true>()
+    }
+
     #[inline(always)]
     pub(crate) fn reload(&mut self) -> BitDStreamStatus {
-        if self.bits_consumed > CONTAINER_BITS {
+        self.reload_impl::<false>()
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn reload_impl<const FAST: bool>(&mut self) -> BitDStreamStatus {
+        if !FAST && self.bits_consumed > CONTAINER_BITS {
             return reload_overflow();
         }
         if self.bytes_behind_ptr() >= CONTAINER_BYTES {
-            return self.reload_fast();
+            // SAFETY: a full word precedes the cursor. The check above caps
+            // consumption at 64 bits, and the fast Huffman path uses at most 55.
+            return unsafe { self.reload_full_word() };
+        }
+        if FAST {
+            return BitDStreamStatus::Overflow;
         }
         if self.ptr == self.start {
             return reload_at_start(self.bits_consumed);
@@ -454,6 +488,25 @@ mod tests {
         for &(expected, nb_bits) in values.iter().rev() {
             assert_eq!(stream.read_bits(nb_bits), expected);
             assert_ne!(stream.reload(), BitDStreamStatus::Overflow);
+        }
+    }
+
+    #[test]
+    fn sequence_state_reads_match_checked_reads() {
+        let word = [0xa3, 0x49, 0xd2, 0x17, 0x4f, 0x86, 0x93, 0xb5];
+        let initial = BitDStream::new(&word).unwrap().bits_consumed;
+        for width in 0..=9 {
+            for skipped in 0..=CONTAINER_BITS - initial - width {
+                let mut direct = BitDStream::new(&word).unwrap();
+                let mut reference = BitDStream::new(&word).unwrap();
+                direct.skip_bits(skipped);
+                reference.skip_bits(skipped);
+                assert_eq!(
+                    direct.read_sequence_state_bits(width),
+                    reference.read_bits(width) as usize
+                );
+                assert_eq!(direct.bits_consumed, reference.bits_consumed);
+            }
         }
     }
 

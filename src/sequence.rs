@@ -1434,13 +1434,36 @@ fn decode_and_execute_sequences_unified(
     }
 }
 
-/// Decode and execute every sequence of one block.
-///
-/// `CHECKED` says whether the destination might run out of wildcopy slack
-/// before the block ends. It is `false` for every growable destination and for
-/// all but the tail of a fixed one, and that instantiation compiles to exactly
-/// the loop that was here before `decode_into_slice`: the comparison below
-/// folds away and `execute_sequence_exact` goes with it.
+struct SequenceLoopContext<'a, 'out> {
+    tables: &'a SequenceTablesState,
+    out: &'a mut DecodeOut<'out>,
+    frame_start: usize,
+    window_size: usize,
+    dictionary: Option<&'a [u8]>,
+    literals: DecodedLiterals<'a>,
+    repeat_offsets: &'a mut RepeatOffsets,
+    limit: OutputLimit,
+    remaining_block_bytes_init: usize,
+    remaining_output_bytes_init: usize,
+    wildcopy_end: usize,
+    ip_end: *const u8,
+}
+
+struct SequenceLoopCursor<'a> {
+    reader: crate::entropy::bitstream::BitDStream<'a>,
+    remaining_sequences: usize,
+    lit_raw: u64,
+    off_raw: u64,
+    ml_raw: u64,
+    out_base: *mut u8,
+    out_pos: usize,
+    reps: [u32; 3],
+    ip: *const u8,
+    remaining_budget: usize,
+}
+
+/// `CHECKED` checks whether a fixed output buffer still has room for a
+/// wide copy. Both versions check the input.
 #[allow(unsafe_code)]
 #[allow(clippy::too_many_arguments)]
 fn execute_block_sequences<const CHECKED: bool>(
@@ -1458,39 +1481,87 @@ fn execute_block_sequences<const CHECKED: bool>(
     wildcopy_end: usize,
 ) -> Result<()> {
     let mut reader = crate::entropy::bitstream::BitDStream::new(section.bitstream)?;
-    // Merge two remaining counters into one, matching C's single oend_w.
-    // Both decrement by the same `total` each iteration, so min stays correct.
-    // The original values are recoverable for append_trailing_literals.
+    let literal_state = fse::init_dstate_seq(&mut reader, &tables.seq_ll);
+    let offset_state = fse::init_dstate_seq(&mut reader, &tables.seq_of);
+    let match_state = fse::init_dstate_seq(&mut reader, &tables.seq_ml);
+    let ip = literals.padded_ptr();
+    // SAFETY: the literal slice lies inside its padded allocation.
+    let ip_end = unsafe { ip.add(literals.len()) };
+    let cursor = SequenceLoopCursor {
+        reader,
+        remaining_sequences: section.number_of_sequences,
+        // SAFETY: state initialization reads at most each table's log bits.
+        lit_raw: unsafe { tables.seq_ll.get_entry_raw(literal_state.state) },
+        off_raw: unsafe { tables.seq_of.get_entry_raw(offset_state.state) },
+        ml_raw: unsafe { tables.seq_ml.get_entry_raw(match_state.state) },
+        out_base: out.as_mut_ptr(),
+        out_pos: out.len(),
+        reps: repeat_offsets.values,
+        ip,
+        remaining_budget: remaining_block_bytes_init.min(remaining_output_bytes_init),
+    };
+    execute_sequence_loop::<CHECKED, true>(
+        SequenceLoopContext {
+            tables,
+            out,
+            frame_start,
+            window_size,
+            dictionary,
+            literals,
+            repeat_offsets,
+            limit,
+            remaining_block_bytes_init,
+            remaining_output_bytes_init,
+            wildcopy_end,
+            ip_end,
+        },
+        cursor,
+    )
+}
+
+#[inline(never)]
+fn execute_checked_sequence_tail<const CHECKED: bool>(
+    context: SequenceLoopContext<'_, '_>,
+    cursor: SequenceLoopCursor<'_>,
+) -> Result<()> {
+    execute_sequence_loop::<CHECKED, false>(context, cursor)
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn execute_sequence_loop<const CHECKED: bool, const BULK: bool>(
+    context: SequenceLoopContext<'_, '_>,
+    cursor: SequenceLoopCursor<'_>,
+) -> Result<()> {
+    let SequenceLoopContext {
+        tables,
+        out,
+        frame_start,
+        window_size,
+        dictionary,
+        literals,
+        repeat_offsets,
+        limit,
+        remaining_block_bytes_init,
+        remaining_output_bytes_init,
+        wildcopy_end,
+        ip_end,
+    } = context;
+    let SequenceLoopCursor {
+        mut reader,
+        mut remaining_sequences,
+        mut lit_raw,
+        mut off_raw,
+        mut ml_raw,
+        mut out_base,
+        mut out_pos,
+        reps,
+        mut ip,
+        mut remaining_budget,
+    } = cursor;
+    let [mut rep0, mut rep1, mut rep2] = reps;
     let merged_budget_init = remaining_block_bytes_init.min(remaining_output_bytes_init);
-    let mut remaining_budget = merged_budget_init;
 
-    let mut literal_state = fse::init_dstate_seq(&mut reader, &tables.seq_ll);
-    let mut offset_state = fse::init_dstate_seq(&mut reader, &tables.seq_of);
-    let mut match_state = fse::init_dstate_seq(&mut reader, &tables.seq_ml);
-    // Pointer-based literal tracking: single advancing pointer replaces
-    // literal_cursor + lit_base (2 vars → 1). End pointer replaces lit_len.
-    // This matches C's litPtr/litEnd approach.
-    // `ip` walks the padded slice, because the fixed-width literal copy below
-    // reads up to 16 bytes past whatever run it is on. `ip_end` is still the
-    // true end of the literals: it bounds how many a block may claim, and
-    // padding must not loosen that.
-    #[allow(unsafe_code)]
-    let mut ip = literals.padded_ptr();
-    #[allow(unsafe_code)]
-    let ip_end = unsafe { literals.padded_ptr().add(literals.len()) };
-
-    let mut out_base = out.as_mut_ptr();
-    let mut out_pos = out.len();
-
-    // Hoist repeat offsets into local variables matching C zstd's aarch64 path
-    // (prevOffset0/1/2 in registers). Avoids load/store through &mut RepeatOffsets
-    // each iteration, which LLVM treats as potentially aliased memory.
-    let [mut rep0, mut rep1, mut rep2] = repeat_offsets.values;
-
-    // Shared execution body: validation, offset resolve, copy literals, copy match.
-    // Used by both the main loop and last-sequence path to avoid duplication.
-    // Accesses mutable locals (remaining_block_bytes, out_pos, etc.) from the
-    // enclosing scope at each call site.
     macro_rules! execute_sequence {
         ($literal_length:expr, $match_length:expr, $offset_value:expr) => {
             let literal_length = $literal_length;
@@ -1607,50 +1678,50 @@ fn execute_block_sequences<const CHECKED: bool>(
         };
     }
 
-    // Pre-read FSE entries as raw u64 for the first sequence.
-    // Raw u64 forces LLVM to use a single 8-byte load per entry instead of
-    // splitting into 3-4 smaller loads (ldrh/ldrb/ldr w on aarch64).
-    let mut lit_raw = unsafe { tables.seq_ll.get_entry_raw(literal_state.state) };
-    let mut off_raw = unsafe { tables.seq_of.get_entry_raw(offset_state.state) };
-    let mut ml_raw = unsafe { tables.seq_ml.get_entry_raw(match_state.state) };
+    macro_rules! reload_sequence {
+        (full) => {{
+            // SAFETY: each iteration starts with two words before the cursor
+            // and reloads at most twice. The bit counts before reloads are
+            // bounded by 7+30+26 without the middle reload, or 7+31+16 and 7+16+26.
+            unsafe { reader.reload_full_word() }
+        }};
+        (checked) => {
+            reader.reload()
+        };
+    }
 
-    // Decode extra bits and compute final values from pre-read entries.
-    // Separate reads for offset, match, and literal (matching C zstd's order)
-    // instead of combining offset+match into one read. This eliminates the
-    // shift/mask extraction from the combined value and simplifies LLVM's
-    // register allocation, improving throughput for high-sequence-count blocks.
-    // Shared by both the main loop and the last-sequence path.
+    // Read offset, match length and literal length in bitstream order.
     macro_rules! decode_sequence {
-        () => {{
+        ($mode:ident) => {{
             let offset_code = fse::raw_entry_nb_additional_bits(off_raw);
             let match_extra_bits = fse::raw_entry_nb_additional_bits(ml_raw);
             let literal_extra_bits = fse::raw_entry_nb_additional_bits(lit_raw);
 
-            // Read offset extra bits first (highest in the bitstream).
-            // Use conditional read_bits_fast (no mask) instead of
-            // read_bits_fast_zero_safe (mask always). The branch is
-            // well-predicted and saves 2 instructions per call on the
-            // common nb_bits > 0 path.
+            // An offset code can have no extra bits. read_bits_fast needs a
+            // positive width, so return zero in that case. On the usual
+            // nonzero path this branch avoids masking the result. Offsets
+            // use at most 31 extra bits. The reload below leaves room for
+            // the remaining fields.
             let offset_extra = if offset_code > 0 {
                 reader.read_bits_fast(offset_code) as u32
             } else {
                 0
             };
 
-            // Read match extra bits.
+            // Match lengths use at most 16 extra bits.
             let match_extra = if match_extra_bits > 0 {
                 reader.read_bits_fast(match_extra_bits) as u32
             } else {
                 0
             };
 
-            // Conditional reload between match and literal reads.
+            // Leave room for the literal length and the three FSE states.
             let combined_om = offset_code + match_extra_bits;
             if combined_om + literal_extra_bits >= 31 {
-                let _ = reader.reload();
+                let _ = reload_sequence!($mode);
             }
 
-            // Read literal extra bits.
+            // Literal lengths also use at most 16 extra bits.
             let literal_extra = if literal_extra_bits > 0 {
                 reader.read_bits_fast(literal_extra_bits) as u32
             } else {
@@ -1664,53 +1735,91 @@ fn execute_block_sequences<const CHECKED: bool>(
         }};
     }
 
-    // Main loop: sequences 1..N-1. FSE state updates and reload are
-    // unconditional, eliminating `is_last` branch overhead per iteration.
-    // Aligning to 64 bytes matches C zstd's `.p2align 6`. Skipped under Miri,
-    // which has no instruction stream to align and cannot execute asm.
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    unsafe {
-        core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags));
+    macro_rules! sequence_step {
+        ($mode:ident) => {{
+            remaining_sequences -= 1;
+
+            let (literal_length, match_length, offset_value) = decode_sequence!($mode);
+
+            let ll_bits = fse::raw_entry_nb_bits(lit_raw);
+            let ml_bits = fse::raw_entry_nb_bits(ml_raw);
+            let of_bits = fse::raw_entry_nb_bits(off_raw);
+            let (ll_delta, ml_delta, of_delta) = if BULK {
+                (
+                    reader.read_sequence_state_bits(ll_bits),
+                    reader.read_sequence_state_bits(ml_bits),
+                    reader.read_sequence_state_bits(of_bits),
+                )
+            } else {
+                let combined_state_bits = ll_bits + ml_bits + of_bits;
+                let state_val = if combined_state_bits > 0 {
+                    reader.read_bits_fast(combined_state_bits) as usize
+                } else {
+                    0
+                };
+                (
+                    (state_val >> (ml_bits + of_bits)) & ((1usize << ll_bits).wrapping_sub(1)),
+                    (state_val >> of_bits) & ((1usize << ml_bits).wrapping_sub(1)),
+                    state_val & ((1usize << of_bits).wrapping_sub(1)),
+                )
+            };
+            let literal_state = fse::raw_entry_new_state(lit_raw) + ll_delta;
+            let match_state = fse::raw_entry_new_state(ml_raw) + ml_delta;
+            let offset_state = fse::raw_entry_new_state(off_raw) + of_delta;
+            lit_raw = unsafe { tables.seq_ll.get_entry_raw(literal_state) };
+            off_raw = unsafe { tables.seq_of.get_entry_raw(offset_state) };
+            ml_raw = unsafe { tables.seq_ml.get_entry_raw(match_state) };
+
+            execute_sequence!(literal_length, match_length, offset_value);
+
+            // The checked reload can report overflow. Keep repeat offsets
+            // local until the block is complete, since the caller discards
+            // the block on error.
+            if reload_sequence!($mode) == BitDStreamStatus::Overflow {
+                return Err(corruption_error("sequence bitstream overflow"));
+            }
+        }};
     }
-    let mut remaining_sequences = section.number_of_sequences;
-    while remaining_sequences > 1 {
-        remaining_sequences -= 1;
 
-        let (literal_length, match_length, offset_value) = decode_sequence!();
-
-        // FSE state updates (unconditional in this loop). All three fit in one
-        // read: 9 + 9 + 8 bits, against the accumulator's 57-bit floor.
-        let ll_bits = fse::raw_entry_nb_bits(lit_raw);
-        let ml_bits = fse::raw_entry_nb_bits(ml_raw);
-        let of_bits = fse::raw_entry_nb_bits(off_raw);
-        let combined_state_bits = ll_bits + ml_bits + of_bits;
-        // Combined state bits is >= 1 for any non-degenerate FSE table,
-        // so use read_bits_fast (no zero-safe mask needed). For the
-        // all-RLE edge case (combined == 0), state_val would be 0 and
-        // new_state + 0 = new_state, which is correct.
-        let state_val = if combined_state_bits > 0 {
-            reader.read_bits_fast(combined_state_bits) as usize
-        } else {
-            0
-        };
-        literal_state.state = fse::raw_entry_new_state(lit_raw)
-            + ((state_val >> (ml_bits + of_bits)) & ((1usize << ll_bits).wrapping_sub(1)));
-        match_state.state = fse::raw_entry_new_state(ml_raw)
-            + ((state_val >> of_bits) & ((1usize << ml_bits).wrapping_sub(1)));
-        offset_state.state =
-            fse::raw_entry_new_state(off_raw) + (state_val & ((1usize << of_bits).wrapping_sub(1)));
-        lit_raw = unsafe { tables.seq_ll.get_entry_raw(literal_state.state) };
-        off_raw = unsafe { tables.seq_of.get_entry_raw(offset_state.state) };
-        ml_raw = unsafe { tables.seq_ml.get_entry_raw(match_state.state) };
-
-        execute_sequence!(literal_length, match_length, offset_value);
-
-        // Reload AFTER copies. Overflow = corrupt bitstream; don't write back
-        // repeat_offsets (caller discards on error). This keeps the
-        // &mut RepeatOffsets pointer dead in the hot loop body.
-        if reader.reload() == BitDStreamStatus::Overflow {
-            return Err(corruption_error("sequence bitstream overflow"));
+    if BULK {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        unsafe {
+            core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags));
         }
+        while remaining_sequences > 1 && reader.can_reload_sequence() {
+            sequence_step!(full);
+        }
+        return execute_checked_sequence_tail::<CHECKED>(
+            SequenceLoopContext {
+                tables,
+                out,
+                frame_start,
+                window_size,
+                dictionary,
+                literals,
+                repeat_offsets,
+                limit,
+                remaining_block_bytes_init,
+                remaining_output_bytes_init,
+                wildcopy_end,
+                ip_end,
+            },
+            SequenceLoopCursor {
+                reader,
+                remaining_sequences,
+                lit_raw,
+                off_raw,
+                ml_raw,
+                out_base,
+                out_pos,
+                reps: [rep0, rep1, rep2],
+                ip,
+                remaining_budget,
+            },
+        );
+    }
+    while remaining_sequences > 1 {
+        sequence_step!(checked);
     }
 
     // Last sequence: no state updates, no reload. Outlined into a cold
